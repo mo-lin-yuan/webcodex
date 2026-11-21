@@ -753,6 +753,24 @@ impl ToolRuntime {
                 projected.output["goal_context"] = goal_context;
             }
         }
+        // A successful, authorized project startup may include advisory local
+        // context. The MCP gateway is best-effort: no provider, unavailable
+        // memory, or timeout must never invalidate the created Workflow Session.
+        if projected.success {
+            if let Some(bootstrap) = bootstrap_context.as_ref() {
+                if let Some(recall) = crate::mcp_gateway::project_auto_memory_context(
+                    self,
+                    &bootstrap.project.config.client_id,
+                    &bootstrap.project.config.path,
+                    &instruction,
+                    auth,
+                )
+                .await
+                {
+                    projected.output["memory_recall"] = recall;
+                }
+            }
+        }
         projected
     }
 }

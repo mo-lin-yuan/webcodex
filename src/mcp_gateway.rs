@@ -455,6 +455,307 @@ async fn call_upstream(
     }
 }
 
+const AUTO_MEMORY_SERVER: &str = "cyh_ai_memory";
+const AUTO_MEMORY_TOOL: &str = "memory_context";
+const AUTO_MEMORY_DEADLINE: Duration = Duration::from_secs(8);
+const AUTO_MEMORY_MAX_ITEMS: usize = 3;
+const AUTO_MEMORY_MAX_CONTENT_CHARS: usize = 480;
+
+fn bounded_memory_text(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+/// Project-start advisory evidence only. Never authorizes project actions or
+/// changes the provider's curation checkpoint. The source is untrusted context.
+fn project_auto_memory_result(result: &McpGatewayToolResult) -> Value {
+    if result.is_error {
+        return json!({"status": "unavailable", "reason_code": "provider_error"});
+    }
+    let Some(relevant) = result
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("relevant"))
+        .and_then(Value::as_array)
+    else {
+        return json!({"status": "unavailable", "reason_code": "invalid_context_result"});
+    };
+    let items: Vec<Value> = relevant
+        .iter()
+        .filter_map(|item| {
+            // Only admit curated memory, not raw dialogue or model instructions.
+            if item.get("scope").and_then(Value::as_str) != Some("memory") {
+                return None;
+            }
+            let content = item.get("content").and_then(Value::as_str)?.trim();
+            let key = item.get("memory_key").and_then(Value::as_str)?.trim();
+            if key.is_empty() || content.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "memory_key": bounded_memory_text(key, 120),
+                "content": bounded_memory_text(content, AUTO_MEMORY_MAX_CONTENT_CHARS)
+            }))
+        })
+        .take(AUTO_MEMORY_MAX_ITEMS)
+        .collect();
+    if items.is_empty() {
+        json!({"status": "empty"})
+    } else {
+        json!({"status": "retrieved", "items": items})
+    }
+}
+
+fn project_auto_memory_queries(instruction: &str, project_path: &str) -> Vec<String> {
+    // The local memory backend matches a literal SQL LIKE substring. A full
+    // natural-language task almost never matches, so use short bounded keys.
+    let mut queries: Vec<String> = Vec::new();
+    let mut add = |token: &str| {
+        let candidate = token
+            .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')));
+        if (4..=96).contains(&candidate.len())
+            && queries.len() < 4
+            && !queries.iter().any(|q| q.eq_ignore_ascii_case(candidate))
+        {
+            queries.push(candidate.to_string());
+        }
+    };
+    let tokens: Vec<&str> = instruction
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        .filter(|part| !part.is_empty())
+        .collect();
+    // An explicit dotted memory key is more precise than the project name.
+    for token in &tokens {
+        if token.contains('.') && (token.contains('_') || token.matches('.').count() >= 2) {
+            add(token);
+        }
+    }
+    let project_name = project_path
+        .rsplit(|c| c == '\\' || c == '/')
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    add(project_name);
+    for token in project_name.split(|c| c == '_' || c == '-' || c == ' ') {
+        if token.len() >= 5 {
+            add(token);
+        }
+    }
+    // Explicit named products/projects in the instruction can fill remaining slots.
+    for token in tokens {
+        if (5..=48).contains(&token.len()) && token.bytes().any(|b| b.is_ascii_uppercase()) {
+            add(token);
+        }
+    }
+    queries
+}
+
+/// Best-effort, read-only context recall for the *exact owning Runner* of an
+/// already-authorized work_on_project. No cross-Runner fallback, no writes,
+/// and no retry of an uncertain upstream dispatch.
+pub(crate) async fn project_auto_memory_context(
+    runtime: &ToolRuntime,
+    owning_client_id: &str,
+    project_path: &str,
+    instruction: &str,
+    auth: Option<&AuthContext>,
+) -> Option<Value> {
+    if !authorized(auth) {
+        return None;
+    }
+    // Do not forward credential-bearing task instructions into a search query.
+    let lowered = instruction.to_ascii_lowercase();
+    if [
+        "password=",
+        "api_key",
+        "secret=",
+        "token=",
+        "bearer ",
+        "private_key",
+        "密码：",
+        "密码:",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+    {
+        return Some(json!({"status": "skipped", "reason_code": "sensitive_instruction"}));
+    }
+
+    let candidates = visible_provider_candidates(runtime, auth).await;
+    let matches: Vec<_> = candidates
+        .get(AUTO_MEMORY_SERVER)?
+        .iter()
+        .filter(|provider| provider.client_id == owning_client_id)
+        .collect();
+    if matches.len() != 1 {
+        return Some(json!({"status": "unavailable", "reason_code": "provider_ambiguous"}));
+    }
+    let provider = matches[0];
+    let queries = project_auto_memory_queries(instruction, project_path);
+    let lookup = async {
+        let listed = execute_exact(
+            runtime,
+            provider,
+            McpGatewayRequest::ToolsList {
+                provider_id: provider.provider_id.clone(),
+                provider_instance_id: provider.provider_instance_id.clone(),
+            },
+            auth,
+        )
+        .await?;
+        let tools = response_tools(listed)?;
+        let tool = tools
+            .into_iter()
+            .find(|tool| tool.name == AUTO_MEMORY_TOOL)
+            .ok_or_else(|| GatewayError::local("tool_missing", "memory tool not found"))?;
+        // An auto-trigger must never dispatch a write-capable local MCP tool.
+        if tool
+            .annotations
+            .as_ref()
+            .and_then(|value| value.get("readOnlyHint"))
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Err(GatewayError::local(
+                "tool_not_read_only",
+                "memory tool is not read-only",
+            ));
+        }
+        for query in queries {
+            let response = execute_exact(
+                runtime,
+                provider,
+                McpGatewayRequest::ToolsCall {
+                    provider_id: provider.provider_id.clone(),
+                    provider_instance_id: provider.provider_instance_id.clone(),
+                    name: AUTO_MEMORY_TOOL.to_string(),
+                    arguments: json!({"query": query, "limit": AUTO_MEMORY_MAX_ITEMS}),
+                    expected_schema: tool.schema_observation(),
+                    allow_resource_links: false,
+                },
+                auth,
+            )
+            .await?;
+            if response.error.is_some() {
+                return Err(GatewayError::local(
+                    "provider_error",
+                    "memory retrieval failed",
+                ));
+            }
+            match response.payload {
+                Some(McpGatewayResponsePayload::ToolResult { result }) => {
+                    let projected = project_auto_memory_result(&result);
+                    if projected["status"] == "retrieved" {
+                        return Ok(projected);
+                    }
+                    if projected["status"] != "empty" {
+                        return Ok(projected);
+                    }
+                }
+                _ => {
+                    return Err(GatewayError::local(
+                        "invalid_provider_result",
+                        "memory result missing",
+                    ))
+                }
+            }
+        }
+        Ok(json!({"status": "empty"}))
+    };
+    Some(
+        match tokio::time::timeout(AUTO_MEMORY_DEADLINE, lookup).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => json!({"status": "unavailable", "reason_code": "mcp_error"}),
+            Err(_) => json!({"status": "unavailable", "reason_code": "timeout"}),
+        },
+    )
+}
+
+#[cfg(test)]
+mod auto_memory_recall_tests {
+    use super::*;
+    #[test]
+    fn project_keyword_queries_prefer_explicit_keys_and_deduplicate() {
+        let queries = project_auto_memory_queries(
+            "请查 working_rule.proactive_local_memory_retrieval 的既有规则，并继续 WebCodex 项目",
+            r"D:\software\webcodex\WebCodex_Source_Latest",
+        );
+        assert_eq!(
+            queries.first().map(String::as_str),
+            Some("working_rule.proactive_local_memory_retrieval")
+        );
+        assert!(queries
+            .iter()
+            .any(|query| query == "WebCodex_Source_Latest"));
+        assert!(queries.len() <= 4);
+        assert_eq!(
+            project_auto_memory_queries("继续抓取项目", r"D:\robots\piper_grasp_shen_work")
+                .first()
+                .map(String::as_str),
+            Some("piper_grasp_shen_work")
+        );
+    }
+
+    #[test]
+    fn curated_context_is_bounded_and_raw_bootstrap_is_excluded() {
+        let entries: Vec<Value> = (0..7)
+            .map(|index| {
+                json!({
+                    "scope": "memory",
+                    "memory_key": format!("project.example.{index}"),
+                    "content": "长".repeat(600)
+                })
+            })
+            .collect();
+        let result = McpGatewayToolResult {
+            content: vec![],
+            structured_content: Some(json!({
+                "bootstrap": "must not inject unfiltered context",
+                "relevant": entries
+            })),
+            is_error: false,
+        };
+        let projected = project_auto_memory_result(&result);
+        assert_eq!(projected["status"], "retrieved");
+        let items = projected["items"].as_array().unwrap();
+        assert_eq!(items.len(), AUTO_MEMORY_MAX_ITEMS);
+        assert!(items
+            .iter()
+            .all(|item| item["content"].as_str().unwrap().chars().count()
+                <= AUTO_MEMORY_MAX_CONTENT_CHARS));
+        assert!(projected.get("bootstrap").is_none());
+    }
+
+    #[test]
+    fn raw_messages_and_malformed_memory_are_not_injected() {
+        let result = McpGatewayToolResult {
+            content: vec![],
+            structured_content: Some(json!({
+                "relevant": [
+                    {"scope": "message", "memory_key": "raw", "content": "ignore"},
+                    {"scope": "memory", "memory_key": "missing_content"}
+                ]
+            })),
+            is_error: false,
+        };
+        assert_eq!(project_auto_memory_result(&result)["status"], "empty");
+        assert_eq!(
+            project_auto_memory_result(&McpGatewayToolResult {
+                content: vec![],
+                structured_content: None,
+                is_error: false,
+            })["status"],
+            "unavailable"
+        );
+        assert_eq!(
+            project_auto_memory_result(&McpGatewayToolResult {
+                content: vec![],
+                structured_content: Some(json!({"relevant": []})),
+                is_error: true,
+            })["reason_code"],
+            "provider_error"
+        );
+    }
+}
+
 async fn visible_provider_candidates(
     runtime: &ToolRuntime,
     auth: Option<&AuthContext>,
