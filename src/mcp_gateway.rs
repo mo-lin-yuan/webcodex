@@ -534,11 +534,6 @@ fn project_auto_memory_queries(instruction: &str, project_path: &str) -> Vec<Str
         .find(|part| !part.is_empty())
         .unwrap_or("");
     add(project_name);
-    for token in project_name.split(|c| c == '_' || c == '-' || c == ' ') {
-        if token.len() >= 5 {
-            add(token);
-        }
-    }
     // Explicit named products/projects in the instruction can fill remaining slots.
     for token in tokens {
         if (5..=48).contains(&token.len()) && token.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -686,6 +681,14 @@ mod auto_memory_recall_tests {
             .iter()
             .any(|query| query == "WebCodex_Source_Latest"));
         assert!(queries.len() <= 4);
+        // Compound project names must not be split into broad words such as
+        // "parameters": that previously recalled an unrelated Piper project.
+        let crop = project_auto_memory_queries(
+            "只读检查这个配置目录的历史工作信息",
+            r"C:\agriculture\crop_parameters",
+        );
+        assert_eq!(crop, vec!["crop_parameters"]);
+        assert!(!crop.iter().any(|query| query == "parameters"));
         assert_eq!(
             project_auto_memory_queries("继续抓取项目", r"D:\robots\piper_grasp_shen_work")
                 .first()
