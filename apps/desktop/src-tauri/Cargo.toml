@@ -10,8 +10,10 @@ publish = false
 
 [lib]
 name = "webcodex_desktop_lib"
-crate-type = ["lib", "cdylib", "staticlib"]
-
+# Native Windows Desktop links this as an rlib. Producing cdylib/staticlib under
+# the local GNU toolchain overflows the PE export ordinal limit; those artifacts
+# are not consumed by the Windows executable.
+crate-type = ["lib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
