@@ -128,9 +128,11 @@ windows-sys = { version = "0.61", features = [
 # debug assertions remain enabled independently of debuginfo.
 [profile.dev]
 debug = 0
+incremental = false
 
 [profile.test]
 debug = 0
+incremental = false
 
 # Release binaries ship via the npm wrapper; optimize for size without
 # changing runtime behavior (panic unwinding stays enabled).
@@ -145,7 +147,7 @@ codegen-units = 1
 inherits = "release"
 lto = "off"
 codegen-units = 16
-incremental = true
+incremental = false
 
 [dev-dependencies]
 # Bounded normalization of Runtime-generated CLI regression snapshots.
