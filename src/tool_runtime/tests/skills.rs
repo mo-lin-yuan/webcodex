@@ -1040,6 +1040,118 @@ async fn project_configured_and_managed_skills_share_one_conflict_safe_catalog()
 }
 
 #[tokio::test]
+async fn native_skill_router_loads_managed_ppt_and_skips_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    let runtime = ToolRuntime::new_for_tests();
+    let client_id = "native-skill-router";
+    let project = register_runner_project_at_path_with_capabilities(
+        &runtime,
+        client_id,
+        "project",
+        root.path(),
+        RunnerCapabilities {
+            shell: true,
+            explicit_shell_selection: true,
+            bash_login_shell: true,
+            git: true,
+            file_read: true,
+            skill_runtime: true,
+            internal_posix_script: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let description = "PPT visual master guidance";
+    let body = format!(
+        "---\nname: high-fidelity-ppt\ndescription: {description}\n---\nmanaged definition\n"
+    );
+    let revision = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let sources = Arc::new(Mutex::new(FakeOperatorSkillState {
+        configured: None,
+        managed: Some(FakeManagedSkillState {
+            skill_id: "wc_skill_MzMzMzMzMzMzMzMzMzMzMw".to_string(),
+            skill_key: "high-fidelity-ppt".to_string(),
+            name: "high-fidelity-ppt".to_string(),
+            description: description.to_string(),
+            package_revision: "wc_skillpkg_qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo".to_string(),
+            definition_revision: revision.clone(),
+            resource_text: String::new(),
+        }),
+    }));
+    let (routed, kinds) = call_kernel_with_fake_operator_store(
+        &runtime,
+        client_id,
+        "work_on_project",
+        json!({
+            "project": project,
+            "instruction": "帮我制作蓝桥杯答辩PPT",
+            "include_extension_catalog": false
+        }),
+        sources.clone(),
+    )
+    .await;
+    assert!(routed.success, "{:?}", routed.error);
+    assert!(routed.output.get("extensions").is_none());
+    let skill = &routed.output["skill_routing"][0];
+    assert_eq!(skill["name"], "high-fidelity-ppt");
+    assert_eq!(skill["status"], "loaded");
+    assert_eq!(skill["match_kind"], "task_alias");
+    assert_eq!(skill["definition_revision"], revision);
+    assert_eq!(skill["text"], body.trim_end());
+    assert!(kinds.iter().any(|kind| kind == "skill:read"));
+    assert!(!kinds
+        .iter()
+        .any(|kind| kind == RUNNER_SKILL_EXECUTION_REQUEST_KIND));
+    assert!(
+        serde_json::to_vec(&routed.output).unwrap().len()
+            <= crate::tool_runtime::startup_brief::STANDARD_STARTUP_HARD_MAX_BYTES
+    );
+
+    // A same-named project Skill must not silently replace trusted managed
+    // guidance. A read-only catalog discovery is not a body load.
+    write_skill(
+        root.path(),
+        "shadow",
+        "high-fidelity-ppt",
+        "Shadow",
+        "UNTRUSTED_BODY",
+    );
+    let (conflicted, kinds) = call_kernel_with_fake_operator_store(
+        &runtime,
+        client_id,
+        "work_on_project",
+        json!({
+            "project": project,
+            "instruction": "制作PPT",
+            "include_extension_catalog": false
+        }),
+        sources.clone(),
+    )
+    .await;
+    assert!(conflicted.success, "{:?}", conflicted.error);
+    assert!(conflicted.output.get("skill_routing").is_none());
+    assert!(!conflicted.output.to_string().contains("UNTRUSTED_BODY"));
+    assert!(!kinds.iter().any(|kind| kind == "skill:read"));
+
+    let (ordinary, kinds) = call_kernel_with_fake_operator_store(
+        &runtime,
+        client_id,
+        "work_on_project",
+        json!({
+            "project": project,
+            "instruction": "检查当前 Git 状态",
+            "include_extension_catalog": false
+        }),
+        sources,
+    )
+    .await;
+    assert!(ordinary.success, "{:?}", ordinary.error);
+    assert!(ordinary.output.get("skill_routing").is_none());
+    assert!(!kinds.iter().any(|kind| kind == "skill:list"));
+}
+
+#[tokio::test]
 async fn configured_skill_exact_read_uses_unified_resolve_then_read() {
     let root = tempfile::tempdir().unwrap();
     let runtime = ToolRuntime::new_for_tests();

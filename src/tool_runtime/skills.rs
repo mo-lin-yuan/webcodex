@@ -1,3 +1,6 @@
+#[path = "local_skill_routes.rs"]
+mod local_skill_routes;
+
 use super::project_resolution::ResolvedProject;
 use super::runtime_metrics::{
     observe_skill_source, RuntimeMetrics, SkillSourceMetricObservation, SkillSourceMetricOperation,
@@ -962,6 +965,97 @@ impl ToolRuntime {
             entries,
             relevance,
         )
+    }
+
+    /// Auto-read only exact, unambiguous operator-installed Skill definitions.
+    /// Task matching is advisory and cannot widen Project authority or execute
+    /// resources. Incomplete or oversized bodies remain explicit load requests.
+    pub(crate) async fn auto_skill_context(
+        &self,
+        project: &ResolvedProject,
+        auth: Option<&AuthContext>,
+        instruction: &str,
+        result_bytes: usize,
+    ) -> Option<Value> {
+        let auth = auth.filter(|auth| auth.has_scope(crate::auth::SCOPE_PROJECT_READ))?;
+        let routes = local_skill_routes::select_routes(instruction);
+        if routes.is_empty() {
+            return None;
+        }
+        const MAX_CONTEXT_BYTES: usize = 24 * 1024;
+        let budget = MAX_CONTEXT_BYTES.min(
+            super::startup_brief::STANDARD_STARTUP_HARD_MAX_BYTES
+                .saturating_sub(result_bytes.saturating_add(64)),
+        );
+        if budget < 512 {
+            return None;
+        }
+        let catalog = self.discover_skills(project, Some(auth)).await.ok()?;
+        if catalog.discovery_truncated {
+            return None;
+        }
+        let mut items = Vec::new();
+        for route in routes {
+            let matches = exact_skill_name_matches(&catalog, route.name).ok()?;
+            let [candidate] = matches.as_slice() else {
+                continue;
+            };
+            let descriptor = &candidate.descriptor;
+            if descriptor.name_conflict
+                || descriptor.trust != "operator_installed_guidance"
+                || descriptor.package_revision.is_none()
+            {
+                continue;
+            }
+            let mut item = json!({
+                "name": descriptor.name,
+                "skill_id": descriptor.skill_id,
+                "definition_revision": descriptor.definition_revision,
+                "package_revision": descriptor.package_revision,
+                "match_kind": route.match_kind,
+                "status": "requires_load",
+                "reason_code": "read_failed",
+            });
+            let read = self
+                .skill_read_file(
+                    project,
+                    descriptor.skill_id.clone(),
+                    Some(SKILL_DEFINITION_FILE.to_string()),
+                    Some(1),
+                    Some(MAX_SKILL_READ_LINES),
+                    Some(descriptor.definition_revision.clone()),
+                    descriptor.package_revision.clone(),
+                    Some(descriptor.definition_revision.clone()),
+                    Some(auth),
+                )
+                .await;
+            if read.success {
+                if read.output["has_more"] == false {
+                    if let Some(text) = read.output["text"].as_str().filter(|text| !text.is_empty())
+                    {
+                        let mut loaded = item.clone();
+                        loaded["status"] = json!("loaded");
+                        loaded.as_object_mut()?.remove("reason_code");
+                        loaded["text"] = json!(text);
+                        items.push(loaded);
+                        let fits = serialized_json_len(&items).is_ok_and(|bytes| bytes <= budget);
+                        if fits {
+                            continue;
+                        }
+                        items.pop();
+                        item["reason_code"] = json!("body_exceeds_budget");
+                    }
+                } else {
+                    item["reason_code"] = json!("incomplete_body");
+                }
+            }
+            items.push(item);
+            if !serialized_json_len(&items).is_ok_and(|bytes| bytes <= budget) {
+                items.pop();
+                break;
+            }
+        }
+        (!items.is_empty()).then(|| json!(items))
     }
 
     pub(crate) async fn skills_catalog_context_projection(

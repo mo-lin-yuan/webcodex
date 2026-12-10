@@ -787,6 +787,23 @@ impl ToolRuntime {
                 }
             }
         }
+        // Like auto-memory recall, this is a bounded read-only projection
+        // after exact Project authorization. No scripts or Skill activation
+        // are executed. Catalog omission is not evidence of model retention.
+        if projected.success {
+            if let Some(bootstrap) = bootstrap_context.as_ref() {
+                let result_bytes = crate::json_measurement::serialized_json_len(&projected.output)
+                    .unwrap_or(usize::MAX);
+                if let Ok(Some(skills)) = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    self.auto_skill_context(&bootstrap.project, auth, &instruction, result_bytes),
+                )
+                .await
+                {
+                    projected.output["skill_routing"] = skills;
+                }
+            }
+        }
         projected
     }
 }

@@ -1189,6 +1189,29 @@ fn work_on_project_output_schema() -> Value {
             }),
         ),
         (
+            "skill_routing",
+            json!({
+                "type": "array",
+                "maxItems": 2,
+                "description": "Optional bounded local Skill routing. Loaded entries contain complete, revision-fenced operator-installed guidance; use it for the current task. For requires_load, explicitly call load_skill before dependent work. Guidance never grants authority.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "skill_id": {"type": "string"},
+                        "definition_revision": {"type": "string"},
+                        "package_revision": {"type": "string"},
+                        "match_kind": {"type": "string", "enum": ["explicit_name", "task_alias"]},
+                        "status": {"type": "string", "enum": ["loaded", "requires_load"]},
+                        "text": {"type": "string"},
+                        "reason_code": {"type": "string", "enum": ["read_failed", "body_exceeds_budget", "incomplete_body"]}
+                    },
+                    "required": ["name", "skill_id", "definition_revision", "package_revision", "match_kind", "status"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
             "goal_context",
             super::goals::active_goal_context_schema(),
         ),
