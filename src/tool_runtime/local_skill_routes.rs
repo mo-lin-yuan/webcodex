@@ -30,17 +30,46 @@ const RULES: &[Rule] = &[
             "幻灯片",
             "演示文稿",
             "答辩演示稿",
+            "演示稿",
+            "presentation deck",
+            "presentation slides",
+            "presentation",
+            "slide deck",
         ],
         actions: &[
             "制作",
             "做",
             "生成",
+            "撰写",
+            "写一个",
+            "写一份",
             "设计",
             "美化",
             "重做",
             "转换",
             "改成",
             "转成",
+            "转为",
+            "出一套",
+            "出一份",
+            "整一个",
+            "整一份",
+            "整一套",
+            "整理成",
+            "排版",
+            "排一下",
+            "重新排",
+            "改得更漂亮",
+            "改得漂亮",
+            "改得好看",
+            "重排",
+            "搞好看",
+            "弄好看",
+            "改好看",
+            "改为",
+            "prepare",
+            "polish",
+            "revamp",
             "可编辑",
             "create",
             "make",
@@ -131,6 +160,10 @@ const RULES: &[Rule] = &[
             "three.js",
             "threejs",
             "三维网页",
+            "三维交互网页",
+            "3d交互网页",
+            "3d互动网页",
+            "三维互动网页",
             "3d网页",
             "三维展示",
             "3d viewer",
@@ -159,10 +192,14 @@ const RULES: &[Rule] = &[
             "代码绘图",
             "代码画图",
             "代码绘画",
+            "代码生成图像",
+            "程序化绘制",
             "数学绘画",
             "procedural drawing",
             "generative art",
             "code drawing",
+            "image from code",
+            "drawing from code",
             "像素级比较",
             "图像拟合",
             "图像重建",
@@ -201,8 +238,22 @@ const RULES: &[Rule] = &[
             "voiceover",
         ],
         actions: &[
-            "制作", "生成", "剪辑", "合成", "渲染", "建模", "录制", "导出", "create", "make",
-            "generate", "edit", "render", "export",
+            "制作",
+            "做视频",
+            "做动画",
+            "生成",
+            "剪辑",
+            "合成",
+            "渲染",
+            "建模",
+            "录制",
+            "导出",
+            "create",
+            "make",
+            "generate",
+            "edit",
+            "render",
+            "export",
         ],
     },
     Rule {
@@ -237,7 +288,8 @@ const RULES: &[Rule] = &[
         name: "local-ai-cli-control",
         targets: &["codex", "qoder", "antigravity", "ai cli", "acp"],
         actions: &[
-            "调用", "调度", "委托", "使用", "运行", "delegate", "dispatch", "invoke", "run", "use",
+            "调用", "调度", "委托", "使用", "运行", "用", "delegate", "dispatch", "invoke", "run",
+            "use",
         ],
     },
     Rule {
@@ -277,6 +329,7 @@ const RULES: &[Rule] = &[
             "windows",
             "文件",
             "目录",
+            "文档",
             "浏览器",
             "桌面",
             "browser",
@@ -321,6 +374,83 @@ fn any_term(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| term(text, needle))
 }
 
+// Editability is an output-mode constraint, not a negation of the PPT task.
+// Remove only specific qualifiers, rather than weakening general opt-out rules.
+fn strip_ppt_mode_constraints(clause: &str) -> String {
+    let mut text = clause.to_owned();
+    if any_term(clause, RULES[0].targets) {
+        for qualifier in [
+            "不需要可编辑",
+            "不要可编辑",
+            "不用可编辑",
+            "无需可编辑",
+            "不要求可编辑",
+            "不要转成可编辑",
+            "不用转成可编辑",
+            "without editable objects",
+            "without editability",
+            "does not need to be editable",
+            "not necessarily editable",
+        ] {
+            text = text.replace(qualifier, "");
+        }
+    }
+    text
+}
+
+// Explicit task negations are composed from the same action vocabulary as the
+// positive routes. Do not treat "不可编辑" as cancelling the PPT task.
+fn has_negated_action(clause: &str) -> bool {
+    RULES.iter().flat_map(|rule| rule.actions).any(|action| {
+        !action.is_ascii()
+            && *action != "可编辑"
+            && ["别", "不", "请勿", "先不"]
+                .iter()
+                .any(|prefix| clause.contains(&format!("{prefix}{action}")))
+    })
+}
+
+// A global Skill opt-out is independent of the requested artifact.
+fn global_skill_opt_out(query: &str) -> bool {
+    let compact: String = query.chars().filter(|ch| !ch.is_whitespace()).collect();
+    for negative in ["不要", "不用", "无需", "不需要", "禁止", "别", "不", "请勿"] {
+        for verb in [
+            "使用",
+            "调用",
+            "加载",
+            "启用",
+            "自动调用",
+            "自动加载",
+            "用",
+            "",
+        ] {
+            for qualifier in ["任何", "所有", "全部", "本地", "相关", ""] {
+                if compact.contains(&format!("{negative}{verb}{qualifier}技能")) {
+                    return true;
+                }
+            }
+        }
+    }
+    any_term(
+        query,
+        &[
+            "跳过技能",
+            "skip skills",
+            "no skills",
+            "without skills",
+            "without using skills",
+            "do not use skills",
+            "don't use skills",
+            "do not use any skills",
+            "don't use any skills",
+            "do not load skills",
+            "don't load skills",
+            "do not load any skills",
+            "don't load any skills",
+        ],
+    )
+}
+
 fn explanatory_or_negative(clause: &str) -> bool {
     let clause = clause.trim();
     [
@@ -328,21 +458,108 @@ fn explanatory_or_negative(clause: &str) -> bool {
         "解释",
         "请解释",
         "讲解",
+        "请讲解",
         "介绍",
         "请介绍",
         "如何",
         "怎么",
+        "请问如何",
+        "请问怎么",
         "是否",
         "有没有",
+        "我想了解",
+        "我想知道",
+        "想了解",
+        "了解一下",
+        "能不能解释",
         "what is",
         "what are",
         "how to",
         "explain",
         "define",
         "why",
+        "can you explain",
+        "please explain",
+        "please describe",
+        "讨论",
+        "请讨论",
+        "正在调研",
+        "调研一下",
+        "你能告诉我",
+        "请告诉我",
+        "我还没决定",
+        "尚未决定",
+        "i want to understand",
     ]
     .iter()
     .any(|prefix| clause.starts_with(prefix))
+        || any_term(
+            clause,
+            &["是怎样的", "是怎么回事", "有什么区别", "的原理是什么"],
+        )
+        || any_term(
+            clause,
+            &[
+                "怎么制作",
+                "如何制作",
+                "制作的方法",
+                "制作的成本",
+                "制作的原理",
+                "creation tutorial",
+                "how to create",
+            ],
+        )
+        || (clause.ends_with("吗")
+            && !any_term(
+                clause,
+                &[
+                    "帮我",
+                    "帮忙",
+                    "麻烦",
+                    "请你",
+                    "请帮",
+                    "可以帮",
+                    "能否帮",
+                    "能不能帮",
+                ],
+            ))
+        || any_term(
+            clause,
+            &["优缺点", "运行成本", "设计原理是什么", "制作原理是什么"],
+        )
+        || has_negated_action(clause)
+        || clause.starts_with("还是")
+        || any_term(
+            clause,
+            &[
+                "已做好",
+                "已经做好",
+                "已制作完成",
+                "已经制作完成",
+                "已经做完",
+                "已做完",
+                "already created",
+                "already finished",
+                "already made",
+            ],
+        )
+        || any_term(
+            clause,
+            &["哪种更适合", "哪个更适合", "哪种更合适", "哪个更合适"],
+        )
+        || (any_term(clause, &["还是", "or"])
+            && any_term(
+                clause,
+                &[
+                    "更合适",
+                    "更适合",
+                    "哪个好",
+                    "哪种",
+                    "更好",
+                    "better",
+                    "prefer",
+                ],
+            ))
         || any_term(
             clause,
             &[
@@ -353,14 +570,28 @@ fn explanatory_or_negative(clause: &str) -> bool {
                 "不需要",
                 "不制作",
                 "不做",
+                "不想做",
+                "不想制作",
+                "不打算",
+                "不准备",
+                "先别",
+                "暂不",
+                "请勿",
+                "不调用",
+                "不使用",
+                "不运行",
+                "不加载",
+                "不启用",
+                "没决定",
                 "do not",
                 "don't",
                 "no need",
                 "without",
+                "not make",
+                "not want to",
             ],
         )
 }
-
 pub(super) fn select_routes(instruction: &str) -> Vec<RouteMatch> {
     // The work_on_project contract already caps instructions at 4000 chars.
     let query = instruction
@@ -368,27 +599,38 @@ pub(super) fn select_routes(instruction: &str) -> Vec<RouteMatch> {
         .take(4000)
         .collect::<String>()
         .to_lowercase();
-    if any_term(
-        &query,
-        &[
-            "不要用技能",
-            "不要使用技能",
-            "不用技能",
-            "不使用技能",
-            "不要调用技能",
-            "不加载技能",
-            "不要加载技能",
-            "without skills",
-            "do not use skills",
-            "don't use skills",
-            "do not load skills",
-            "don't load skills",
-        ],
-    ) {
+    if global_skill_opt_out(&query) {
         return Vec::new();
     }
-    let clauses: Vec<_> = query
-        .split(['，', '。', '；', '！', '？', ',', ';', '!', '?', '\n'])
+    // Keep a comparison's question together with the alternatives it refers to.
+    // A comma is not a task boundary when the sentence is asking for a choice.
+    // A contrast clause can introduce an independent positive task after an
+    // opt-out. Preserve its instruction instead of rejecting the entire sentence.
+    let normalized = query
+        .replace("但是", "；")
+        .replace("但请", "；请")
+        .replace("而是", "；")
+        .replace(" but ", "；")
+        .replace(" instead ", "；");
+    let clauses: Vec<_> = normalized
+        .split(['。', '；', '！', '？', ';', '!', '?', '\n'])
+        .filter(|sentence| {
+            !any_term(
+                sentence,
+                &[
+                    "哪种更适合",
+                    "哪个更适合",
+                    "哪种更合适",
+                    "哪个更合适",
+                    "哪个更好",
+                    "哪种更好",
+                    "which is better",
+                    "which would be better",
+                ],
+            )
+        })
+        .flat_map(|sentence| sentence.split(['，', ',']))
+        .map(strip_ppt_mode_constraints)
         .filter(|clause| !explanatory_or_negative(clause))
         .collect();
     let mut matches = Vec::new();
@@ -466,6 +708,53 @@ mod tests {
             ("整理 Windows 本地文件", "webcodex-fast-control"),
         ] {
             assert_eq!(names(query).first().copied(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn ppt_colloquial_requests_and_output_constraints() {
+        for query in [
+            "出一套答辩PPT",
+            "把项目材料整理成演示文稿",
+            "这个PPT需要重排版",
+            "给我整一个PPT",
+            "把这个PPT搞好看点",
+            "prepare a presentation deck",
+            "制作PPT不要可编辑",
+            "make a PowerPoint without editable objects",
+        ] {
+            assert_eq!(names(query), vec!["high-fidelity-ppt"], "{query}");
+        }
+        for query in [
+            "制作PPT还是做视频更合适？",
+            "我想了解制作PPT的原理",
+            "请讲解如何制作PPT",
+            "我不想做PPT",
+            "不要可编辑PPT",
+        ] {
+            assert!(names(query).is_empty(), "{query}: {:?}", names(query));
+        }
+    }
+
+    #[test]
+    fn distinguish_artifact_intent_from_completed_work_and_comparisons() {
+        for query in [
+            "帮我排一下PPT",
+            "帮忙把PPT改得更漂亮",
+            "create a presentation for our competition",
+        ] {
+            assert_eq!(names(query), vec!["high-fidelity-ppt"], "{query}");
+        }
+        assert_eq!(
+            names("制作三维交互网页"),
+            vec!["threejs-skills", "ui-orchestrator"]
+        );
+        for query in [
+            "PPT制作流程是怎样的",
+            "PPT已做好，只检查Git状态",
+            "PPT 制作与视频制作，哪种更适合？",
+        ] {
+            assert!(names(query).is_empty(), "{query}: {:?}", names(query));
         }
     }
 
