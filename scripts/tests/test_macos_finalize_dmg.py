@@ -116,7 +116,7 @@ class DmgWorkflowTests(unittest.TestCase):
         for workflow, lane, build in (
             ("release-build.yml", "macos", "Build and verify native macOS candidate"),
             ("extended-native.yml", "macos-intel", "Check macOS Intel runtime surfaces"),
-            ("ci.yml", "test-macos-desktop", "Check Desktop Rust"),
+            ("ci.yml", "test-macos-core", "Check Desktop Rust"),
         ):
             text = job((ROOT / ".github/workflows" / workflow).read_text(), lane)
             self.assertLess(text.index("macos_finalize_dmg.sh --preflight"), text.index(build))

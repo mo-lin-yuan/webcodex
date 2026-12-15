@@ -519,9 +519,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("darwin-x64", macos_core)
         self.assertNotIn("macos-15-intel", macos_core)
         self.assertIn("python3 scripts/check_production_warnings.py", macos_core)
-        self.assertIn("platform: darwin-arm64", macos_desktop)
-        self.assertNotIn("darwin-x64", macos_desktop)
-        self.assertIn("--bundles dmg", macos_desktop)
+        # One native Apple Silicon allocation executes BOTH suites; the Ubuntu
+        # Desktop check may only validate that the native DMG smoke passed.
+        self.assertIn("runner: macos-15", macos_core)
+        self.assertIn("--bundles dmg", macos_core)
+        self.assertIn("cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml", macos_core)
+        self.assertIn("desktop_smoke: ${{ steps.desktop_native_smoke.outcome }}", macos_core)
+        self.assertIn("runs-on: ubuntu-latest", macos_desktop)
+        self.assertIn("needs: [changes, test-macos-core]", macos_desktop)
+        self.assertIn('test "$DESKTOP_SMOKE" = success', macos_desktop)
+        self.assertNotIn("--bundles dmg", macos_desktop)
 
         windows_core = job_block("test-windows-core", "test-windows-runner")
         windows_runner = job_block("test-windows-runner", "test-windows-package")
@@ -552,8 +559,6 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
         pairs = {
             "test-docker-server": "needs_docker",
-            "test-macos-core": "needs_macos",
-            "test-macos-desktop": "needs_macos_desktop",
             "test-windows-core": "needs_windows_core",
             "test-windows-runner": "needs_windows_runner",
             "test-windows-package": "needs_windows_package",
@@ -570,6 +575,22 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 self.assertIn("needs: changes", block)
                 self.assertIn(f"if: needs.changes.outputs.{output_name} == 'true'", block)
+
+        # Native ARM64 Core job is required for EITHER classifier output.
+        # Desktop evidence gate uses Ubuntu and fails closed on a skipped smoke.
+        macos_native = workflow[workflow.index("  test-macos-core:\n"):workflow.index("  test-macos-desktop:\n")]
+        macos_desktop = workflow[workflow.index("  test-macos-desktop:\n"):workflow.index("  test-macos:\n")]
+        self.assertIn(
+            "if: ${{ needs.changes.outputs.needs_macos == 'true' || needs.changes.outputs.needs_macos_desktop == 'true' }}",
+            macos_native,
+        )
+        self.assertIn(
+            "if: ${{ !cancelled() && needs.changes.outputs.needs_macos_desktop == 'true' }}",
+            macos_desktop,
+        )
+        self.assertIn("runs-on: ubuntu-latest", macos_desktop)
+        self.assertIn("NEEDS_MACOS_MACHINE:", workflow)
+        self.assertIn('require_lane arm64-host "$NEEDS_MACOS_MACHINE" "$CORE_RESULT"', workflow)
 
         for aggregate in ("test", "test-macos", "test-windows", "test-native"):
             start = workflow.index(f"  {aggregate}:\n")
