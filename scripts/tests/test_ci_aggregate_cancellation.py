@@ -70,9 +70,40 @@ class AggregateCancellationTests(unittest.TestCase):
         for name, lanes in optional.items():
             for lane in lanes:
                 with self.subTest(aggregate=name, lane=lane):
-                    self.assertEqual(self.run_gate(name, {f"NEEDS_{lane}": "false", f"{lane}_RESULT": "skipped"}).returncode, 0)
+                    overrides = {f"NEEDS_{lane}": "false", f"{lane}_RESULT": "skipped"}
+                    if name == "test-macos" and lane == "CORE":
+                        # Core and Desktop now share one actual ARM64 host. The
+                        # host can be skipped only when NEITHER suite is required.
+                        overrides.update(NEEDS_DESKTOP="false", DESKTOP_RESULT="skipped",
+                                         NEEDS_MACOS_MACHINE="false")
+                    self.assertEqual(self.run_gate(name, overrides).returncode, 0)
                     for result in ("failure", "cancelled", "success"):
-                        self.assertNotEqual(self.run_gate(name, {f"NEEDS_{lane}": "false", f"{lane}_RESULT": result}).returncode, 0)
+                        self.assertNotEqual(
+                            self.run_gate(name, {**overrides, f"{lane}_RESULT": result}).returncode, 0
+                        )
+
+    def test_shared_macos_host_enforces_core_only_desktop_only_and_both(self) -> None:
+        # One native macOS allocation replaces two independently scheduled jobs,
+        # but the stable required Desktop check must fail closed on missing smoke.
+        for core, desktop in ((True, True), (True, False), (False, True), (False, False)):
+            required_host = core or desktop
+            env = {
+                "NEEDS_CORE": str(core).lower(),
+                "NEEDS_DESKTOP": str(desktop).lower(),
+                "NEEDS_MACOS_MACHINE": str(required_host).lower(),
+                "CORE_RESULT": "success" if required_host else "skipped",
+                "DESKTOP_RESULT": "success" if desktop else "skipped",
+            }
+            with self.subTest(core=core, desktop=desktop):
+                self.assertEqual(self.run_gate("test-macos", env).returncode, 0)
+                if required_host:
+                    self.assertNotEqual(
+                        self.run_gate("test-macos", {**env, "CORE_RESULT": "skipped"}).returncode, 0
+                    )
+                if desktop:
+                    self.assertNotEqual(
+                        self.run_gate("test-macos", {**env, "DESKTOP_RESULT": "skipped"}).returncode, 0
+                    )
 
 
 if __name__ == "__main__":
